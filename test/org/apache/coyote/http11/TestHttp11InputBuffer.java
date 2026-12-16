@@ -141,6 +141,19 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
+    public void testBug51557ValidObsText() {
+
+        // obs-text (0x80 to 0xFF) is permitted in a header value
+        Bug51557Client client = new Bug51557Client("X-Bug51557Valid", "12é34");
+
+        client.doRequest();
+        Assert.assertTrue(client.isResponse200());
+        Assert.assertEquals("12é34abcd", client.getResponseBody());
+        Assert.assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
     public void testBug51557Invalid() {
 
         Bug51557Client client = new Bug51557Client("X-Bug51557=Invalid", "1234", true);

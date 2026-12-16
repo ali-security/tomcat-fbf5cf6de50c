@@ -25,4 +25,21 @@ public class TestHttpParser {
     public void testTokenDel() {
         Assert.assertFalse("DEL is not a token", HttpParser.isToken(127));
     }
+
+
+    @Test
+    public void testControl() {
+        for (int i = 0; i < 32; i++) {
+            Assert.assertTrue(HttpParser.isControl(i));
+        }
+        Assert.assertTrue("DEL is a control character", HttpParser.isControl(127));
+        for (int i = 32; i < 127; i++) {
+            Assert.assertFalse(HttpParser.isControl(i));
+        }
+        // obs-text (signed bytes 0x80 to 0xFF) is not a control character
+        for (int i = Byte.MIN_VALUE; i < 0; i++) {
+            Assert.assertFalse(HttpParser.isControl((byte) i));
+        }
+        Assert.assertFalse(HttpParser.isControl(255));
+    }
 }

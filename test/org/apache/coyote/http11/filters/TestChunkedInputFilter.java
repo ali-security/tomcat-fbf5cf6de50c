@@ -158,6 +158,108 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
     }
 
     @Test
+    public void testTrailingHeaderNameNotToken() throws Exception {
+        // SP is not a token character so it is not valid in a header name
+        doTestTrailingHeader("x-trailer1 : TestValue1", false, null);
+    }
+
+    @Test
+    public void testTrailingHeaderNameNoColon() throws Exception {
+        // The CRLF (and the following line) must not be absorbed into the name
+        doTestTrailingHeader("x-trailer1" + SimpleHttpClient.CRLF +
+                "x-trailer1: TestValue1", false, null);
+    }
+
+    @Test
+    public void testTrailingHeaderValueControl() throws Exception {
+        doTestTrailingHeader("x-trailer1: Test\u0001Value1", false, null);
+    }
+
+    @Test
+    public void testTrailingHeaderValueNul() throws Exception {
+        doTestTrailingHeader("x-trailer1: Test\u0000Value1", false, null);
+    }
+
+    @Test
+    public void testTrailingHeaderValueDel() throws Exception {
+        doTestTrailingHeader("x-trailer1: Test\u007fValue1", false, null);
+    }
+
+    @Test
+    public void testTrailingHeaderValueHtab() throws Exception {
+        // HT is the only control character permitted in a header value
+        doTestTrailingHeader("x-trailer1: Test\tValue1", true, "Test\tValue1");
+    }
+
+    @Test
+    public void testTrailingHeaderValueObsText() throws Exception {
+        doTestTrailingHeader("x-trailer1: TestéValue1", true, "TestéValue1");
+    }
+
+    private void doTestTrailingHeader(String firstTrailer, boolean expectPass,
+            String expectedValue) throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        // Configure allowed trailer headers
+        tomcat.getConnector().setProperty("allowedTrailerHeaders", "X-Trailer1,X-Trailer2");
+
+        EchoHeaderServlet servlet = new EchoHeaderServlet(expectPass);
+        Tomcat.addServlet(ctx, "servlet", servlet);
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST /echo-params.jsp HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: any" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" +
+                    SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            firstTrailer + SimpleHttpClient.CRLF +
+            "x-trailer2: TestValue2" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client =
+                new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        Exception processException = null;
+        try {
+            client.processRequest();
+        } catch (Exception e) {
+            // Socket was probably closed before client had a chance to read
+            // response
+            processException = e;
+        }
+
+        if (expectPass) {
+            Assert.assertTrue(client.isResponse200());
+            Assert.assertEquals("nullnull7" + expectedValue + "TestValue2",
+                    client.getResponseBody());
+            Assert.assertNull(processException);
+            Assert.assertFalse(servlet.getExceptionDuringRead());
+        } else {
+            if (processException == null) {
+                Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+            }
+            Assert.assertTrue(servlet.getExceptionDuringRead());
+        }
+    }
+
+    @Test
     public void testTrailingHeadersSizeLimit() throws Exception {
         // Setup Tomcat instance
         Tomcat tomcat = getTomcatInstance();
