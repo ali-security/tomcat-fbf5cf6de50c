@@ -18,6 +18,9 @@ package org.apache.tomcat.util.net;
 
 import java.util.Arrays;
 
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -90,6 +93,17 @@ public class TestClientCertTls13 extends TomcatBaseTest {
         // And add force authentication to occur on the initial handshake
         tomcat.getConnector().setProperty("clientAuth", "required");
 
-        TesterSupport.configureClientSsl();
+        // TesterSupport.configureClientSsl() pins the client SSLContext to
+        // TLSv1.2, which can never complete a handshake with the TLSv1.3-only
+        // connector configured above on a JRE that has TLSv1.3 (Java 8u261+,
+        // Java 11+). Use a TLSv1.3 client context so the test really runs.
+        if (TLS.isTlsv13Available()) {
+            SSLContext sc = SSLContext.getInstance(Constants.SSL_PROTO_TLSv1_3);
+            sc.init(TesterSupport.getUser1KeyManagers(),
+                    TesterSupport.getTrustManagers(), null);
+            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
+        } else {
+            TesterSupport.configureClientSsl();
+        }
     }
 }

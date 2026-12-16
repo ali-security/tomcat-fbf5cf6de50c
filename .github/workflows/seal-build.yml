@@ -1,0 +1,502 @@
+# Sealed-libraries build of Apache Tomcat 8.5.35 (tomcat-embed-core).
+# Upstream Tomcat 8.5.x ships no GitHub Actions CI (and no .travis.yml), so this
+# workflow is authored from the project's own build.xml / BUILDING.txt / build.properties.default:
+#   build: `ant package embed-jars`   (embed-jars needs annotations-api.jar that only package builds)
+#   test:  `ant test` with one connector enabled per leg (execute.test.nio / nio2 / apr)
+# Toolchain matches the release (public jar manifest: Ant 1.9.9, Created-By 1.7.0_80-b15,
+# X-Compile-Target-JDK 1.7): the jar is built on OpenJDK 7 (Zulu 7u352; Oracle 7u80 is not
+# redistributable) + Ant 1.9.9. Tests run on JDK 8 (Tomcat 8.5 supports Java 7+): JDK 7's JSSE
+# lacks the TLS/cipher support the SSL/OpenSSL test suites exercise against a modern OpenSSL.
+# tomcat-native 1.2.18 / commons-daemon 1.1.0 per build.properties.default. The test legs load
+# tomcat-native 1.2.23, because 1.2.18 crashes when a CRL is configured (BZ 63500) and the
+# TestCrlSupport OpenSSL rows skip on it.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test class names (e.g. TestRequest TestHttp11InputBuffer); empty = full suite"
+        required: false
+        default: ""
+
+env:
+  ANT_VERSION: "1.9.9"
+  JAVA_VERSION: "8.0.372+7"
+  BUILD_JDK_URL: "https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz"
+  BUILD_JDK_SHA256: "8a7387c1ed151474301b6553c6046f865dc6c1e1890bcf106acc2780c55727c8"
+  TCNATIVE_VERSION: "1.2.18"
+  TCNATIVE_SHA512: "66481c1f36dc7ea909bf8d55075a232bf6dea3300b56d36415b13da4aefbee16cb52456f3d44b4a2b09b43cd8c7df628145a0623b9cdfa322bc2432e6c44827f"
+  TEST_TCNATIVE_VERSION: "1.2.23"
+  TEST_TCNATIVE_SHA512: "89a0363961d322a87f4e752f4727f54f28ac6e4ad10fa21b6b7390c62b041d4068672d95495d9233c1cad7d6c1dc3c85fbd0186894085b3b94e476876af160ee"
+  OPENSSL_VERSION: "1.0.2u"
+  OPENSSL_SHA256: "ecd0c6ffb493dd06707d38b14bb4d8c2288bb7033735606569d8f90f89669d16"
+  CURL: "curl -fsSL --retry 12 --retry-delay 30 --retry-max-time 900 --retry-all-errors --connect-timeout 30"
+  LC_ALL: C.UTF-8
+  LANG: C.UTF-8
+  ANT_OPTS: "-Xmx2g"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The release jar was compiled by JDK 1.7.0_80. actions/setup-java's Zulu index no longer
+      # serves Java 7, so fetch the Zulu 7 tarball directly (checksum-pinned) and point JAVA_HOME at it.
+      - name: Install build JDK 7 (Zulu 7u352)
+        run: |
+          $CURL -o "$RUNNER_TEMP/jdk7.tgz" "$BUILD_JDK_URL"
+          echo "${BUILD_JDK_SHA256}  $RUNNER_TEMP/jdk7.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/jdk7"
+          tar -xzf "$RUNNER_TEMP/jdk7.tgz" -C "$RUNNER_TEMP/jdk7" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk7" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk7/bin" >> "$GITHUB_PATH"
+
+      # Ant keeps every build dependency under base.path (~/tomcat-build-libs) and skips a download
+      # when the file is already there; the versions all live in build.properties.default.
+      - uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-8.5.35-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+
+      - name: Install Ant ${{ env.ANT_VERSION }}
+        run: |
+          $CURL -o "$RUNNER_TEMP/ant.tgz" "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          # The runner image exports ANT_HOME for its own Ant; override it so the pinned launcher really runs.
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+
+      # build.properties.default of 8.5.35 points ecj at plain-http eclipse mirrors and the Apache
+      # artifacts at closer.lua mirrors, and build.xml downloads without retries.
+      # Prefetch the exact pinned versions into base.path with retries; Ant then skips its downloads.
+      - name: Prefetch build and test dependencies
+        run: |
+          L="$HOME/tomcat-build-libs"; mkdir -p "$L"
+          M=https://repo1.maven.org/maven2
+          get() { # <dest> <url>
+            if [ ! -s "$1" ]; then mkdir -p "$(dirname "$1")"; $CURL -o "$1.part" "$2"; mv "$1.part" "$1"; fi
+          }
+          if [ ! -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar" ]; then
+            $CURL -o "$RUNNER_TEMP/cd.tgz" "https://archive.apache.org/dist/commons/daemon/binaries/commons-daemon-1.1.0-bin.tar.gz"
+            tar -xzf "$RUNNER_TEMP/cd.tgz" -C "$L"
+          fi
+          get "$L/commons-daemon-1.1.0/commons-daemon-1.1.0-native-src.tar.gz" "https://archive.apache.org/dist/commons/daemon/source/commons-daemon-1.1.0-native-src.tar.gz"
+          get "$L/tomcat-native-${TCNATIVE_VERSION}/tomcat-native.tar.gz" "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz"
+          echo "${TCNATIVE_SHA512}  $L/tomcat-native-${TCNATIVE_VERSION}/tomcat-native.tar.gz" | sha512sum -c -
+          get "$L/ecj-4.6.3/ecj-4.6.3.jar" "https://archive.eclipse.org/eclipse/downloads/drops4/R-4.6.3-201703010400/ecj-4.6.3.jar"
+          echo "372da97d5f37095a3616c730170dc541b93acb8f50370cd9b0d81fba4583e865f0c933dc012155f26638306b82a402eaab209123cd0a979fa7c86313c0fca477  $L/ecj-4.6.3/ecj-4.6.3.jar" | sha512sum -c -
+          get "$L/junit-4.12/junit-4.12.jar" "$M/junit/junit/4.12/junit-4.12.jar"
+          echo "2973d150c0dc1fefe998f834810d68f278ea58ec  $L/junit-4.12/junit-4.12.jar" | sha1sum -c -
+          get "$L/hamcrest-1.3/hamcrest-core-1.3.jar" "$M/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
+          get "$L/easymock-3.2/easymock-3.2.jar" "$M/org/easymock/easymock/3.2/easymock-3.2.jar"
+          get "$L/objenesis-1.2/objenesis-1.2.jar" "$M/org/objenesis/objenesis/1.2/objenesis-1.2.jar"
+          get "$L/cglib-2.2.2/cglib-nodep-2.2.2.jar" "$M/cglib/cglib-nodep/2.2.2/cglib-nodep-2.2.2.jar"
+          echo "00d456bb230c70c0b95c76fb28e429d42f275941  $L/cglib-2.2.2/cglib-nodep-2.2.2.jar" | sha1sum -c -
+          test -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar"
+          ls -lR "$L" | grep -E '\.(jar|tar\.gz)$'
+
+      # execute.validate=false: the Checkstyle gate is a style check that never executes code;
+      # it is pinned off here (build.properties overrides the default) rather than in the source.
+      - name: Build (ant package embed-jars)
+        run: |
+          printf 'base.path=%s\nexecute.validate=false\n' "$HOME/tomcat-build-libs" > build.properties
+          ant -version
+          java -version
+          ant -noinput package embed-jars
+          mkdir -p seal-dist
+          cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-8.5.35.jar
+          ls -l seal-dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core-8.5.35
+          path: seal-dist/tomcat-embed-core-8.5.35.jar
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [nio, nio2, apr]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: ''
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-8.5.35-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+
+      - name: Install Ant ${{ env.ANT_VERSION }}
+        run: |
+          $CURL -o "$RUNNER_TEMP/ant.tgz" "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Prefetch build and test dependencies
+        run: |
+          L="$HOME/tomcat-build-libs"; mkdir -p "$L"
+          M=https://repo1.maven.org/maven2
+          get() { # <dest> <url>
+            if [ ! -s "$1" ]; then mkdir -p "$(dirname "$1")"; $CURL -o "$1.part" "$2"; mv "$1.part" "$1"; fi
+          }
+          if [ ! -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar" ]; then
+            $CURL -o "$RUNNER_TEMP/cd.tgz" "https://archive.apache.org/dist/commons/daemon/binaries/commons-daemon-1.1.0-bin.tar.gz"
+            tar -xzf "$RUNNER_TEMP/cd.tgz" -C "$L"
+          fi
+          get "$L/commons-daemon-1.1.0/commons-daemon-1.1.0-native-src.tar.gz" "https://archive.apache.org/dist/commons/daemon/source/commons-daemon-1.1.0-native-src.tar.gz"
+          get "$L/tomcat-native-${TCNATIVE_VERSION}/tomcat-native.tar.gz" "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz"
+          echo "${TCNATIVE_SHA512}  $L/tomcat-native-${TCNATIVE_VERSION}/tomcat-native.tar.gz" | sha512sum -c -
+          get "$L/ecj-4.6.3/ecj-4.6.3.jar" "https://archive.eclipse.org/eclipse/downloads/drops4/R-4.6.3-201703010400/ecj-4.6.3.jar"
+          echo "372da97d5f37095a3616c730170dc541b93acb8f50370cd9b0d81fba4583e865f0c933dc012155f26638306b82a402eaab209123cd0a979fa7c86313c0fca477  $L/ecj-4.6.3/ecj-4.6.3.jar" | sha512sum -c -
+          get "$L/junit-4.12/junit-4.12.jar" "$M/junit/junit/4.12/junit-4.12.jar"
+          echo "2973d150c0dc1fefe998f834810d68f278ea58ec  $L/junit-4.12/junit-4.12.jar" | sha1sum -c -
+          get "$L/hamcrest-1.3/hamcrest-core-1.3.jar" "$M/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
+          get "$L/easymock-3.2/easymock-3.2.jar" "$M/org/easymock/easymock/3.2/easymock-3.2.jar"
+          get "$L/objenesis-1.2/objenesis-1.2.jar" "$M/org/objenesis/objenesis/1.2/objenesis-1.2.jar"
+          get "$L/cglib-2.2.2/cglib-nodep-2.2.2.jar" "$M/cglib/cglib-nodep/2.2.2/cglib-nodep-2.2.2.jar"
+          echo "00d456bb230c70c0b95c76fb28e429d42f275941  $L/cglib-2.2.2/cglib-nodep-2.2.2.jar" | sha1sum -c -
+          test -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar"
+          ls -lR "$L" | grep -E '\.(jar|tar\.gz)$'
+
+
+      - name: Install APR development package
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libapr1-dev build-essential
+
+      - uses: actions/cache@v4
+        id: native-cache
+        with:
+          path: ~/native
+          key: native-openssl${{ env.OPENSSL_VERSION }}-tcnative${{ env.TEST_TCNATIVE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-jdk${{ env.JAVA_VERSION }}
+
+      # The APR connector leg (and the APR-backed SSL tests) need tomcat-native. 8.5.35's OpenSSL
+      # cipher tests (TesterOpenSSL) know OpenSSL up to 1.1.1 and were run upstream against 1.0.2, and tcnative 1.2.23 predates
+      # OpenSSL 3, so both use a private OpenSSL 1.0.2u build.
+      - name: Build OpenSSL ${{ env.OPENSSL_VERSION }} and tomcat-native ${{ env.TEST_TCNATIVE_VERSION }}
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          N="$HOME/native"
+          $CURL -o "$RUNNER_TEMP/openssl.tgz" "https://www.openssl.org/source/old/1.0.2/openssl-${OPENSSL_VERSION}.tar.gz"
+          echo "${OPENSSL_SHA256}  $RUNNER_TEMP/openssl.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/openssl.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}"
+          ./config shared --prefix="$N/openssl" --openssldir="$N/openssl/ssl" "-Wl,-rpath,$N/openssl/lib" > /dev/null
+          make depend > /dev/null 2>&1
+          make > /dev/null 2>&1
+          make install_sw > /dev/null
+          "$N/openssl/bin/openssl" version
+          $CURL -o "$RUNNER_TEMP/tcn.tgz" "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TEST_TCNATIVE_VERSION}/source/tomcat-native-${TEST_TCNATIVE_VERSION}-src.tar.gz"
+          echo "${TEST_TCNATIVE_SHA512}  $RUNNER_TEMP/tcn.tgz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/tcn.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tomcat-native-${TEST_TCNATIVE_VERSION}-src/native"
+          LDFLAGS="-Wl,-rpath,$N/openssl/lib" ./configure --with-apr=/usr/bin/apr-1-config \
+            --with-java-home="$JAVA_HOME" --with-ssl="$N/openssl" --prefix="$N/tcnative" > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+
+      - name: Show native libraries
+        run: |
+          ls -l "$HOME/native/tcnative/lib"
+          "$HOME/native/openssl/bin/openssl" version
+
+      # The certificates committed in 8.5.35 (test/org/apache/tomcat/util/net) expired in Feb 2019
+      # (CA in Feb 2021), so every TLS test fails with certificate_expired. Regenerate the same PKI
+      # (same DNs, aliases ca/tomcat/user1, storepass changeit, copy1 keypass tomcatpass; see
+      # keystore-info.txt / TesterSupport) with long validity. Test-only files, never in the jar.
+      - name: Regenerate expired test certificates
+        working-directory: test/org/apache/tomcat/util/net
+        run: |
+          SP=changeit; KP=tomcatpass; DAYS=7300
+          tmp=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -sha256 -days $DAYS -nodes \
+            -keyout "$tmp/ca-key.pem" -out "$tmp/ca-cert.pem" -subj "/C=US/CN=ca-test.tomcat.apache.org"
+          rm -f ca.jks
+          keytool -importcert -noprompt -storetype JKS -alias ca -file "$tmp/ca-cert.pem" -keystore ca.jks -storepass $SP
+          leaf() { # <name> <cn> [ext]
+            local name=$1 cn=$2 ext=${3:-}
+            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmp/$name-key.pem"
+            printf 'basicConstraints=CA:FALSE\n' > "$tmp/$name.ext"
+            if [ -n "$ext" ]; then printf '%s\n' "$ext" >> "$tmp/$name.ext"; fi
+            openssl req -new -key "$tmp/$name-key.pem" -sha256 -subj "/C=US/CN=$cn" -out "$tmp/$name.csr"
+            openssl x509 -req -in "$tmp/$name.csr" -CA "$tmp/ca-cert.pem" -CAkey "$tmp/ca-key.pem" \
+              -CAcreateserial -sha256 -days $DAYS -extfile "$tmp/$name.ext" -out "$tmp/$name-cert.pem"
+          }
+          jks() { # <name> <alias> <store> <keypass>
+            local name=$1 alias=$2 store=$3 keypass=$4
+            cat "$tmp/$name-cert.pem" "$tmp/ca-cert.pem" > "$tmp/$name-chain.pem"
+            openssl pkcs12 -export -in "$tmp/$name-chain.pem" -inkey "$tmp/$name-key.pem" -name $alias \
+              -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+              -passout pass:$SP -out "$tmp/$name.p12"
+            rm -f "$store"
+            keytool -importkeystore -noprompt -srckeystore "$tmp/$name.p12" -srcstoretype PKCS12 \
+              -srcstorepass $SP -srcalias $alias -destkeystore "$store" -deststoretype JKS \
+              -deststorepass $SP -destkeypass $keypass -destalias $alias
+          }
+          leaf localhost localhost "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          leaf user1 user1 ""
+          jks localhost tomcat localhost.jks $SP
+          jks localhost tomcat localhost-copy1.jks $KP
+          jks user1 user1 user1.jks $SP
+          # TesterSupport.CA_CERT_PEM (the APR connector's SSLCACertificateFile) must be the new CA too.
+          cp "$tmp/ca-cert.pem" ca-cert.pem
+          cp "$tmp/localhost-cert.pem" localhost-cert.pem
+          cp "$tmp/localhost-key.pem" localhost-key.pem
+          head -1 localhost-key.pem
+          rm -rf "$tmp"
+          openssl x509 -in localhost-cert.pem -noout -subject -enddate
+
+      - name: Configure build.properties (${{ matrix.connector }} connector)
+        run: |
+          C="${{ matrix.connector }}"
+          on() { [ "$C" = "$1" ] && echo true || echo false; }
+          cat > build.properties <<EOF
+          base.path=$HOME/tomcat-build-libs
+          execute.validate=false
+          execute.test.nio=$(on nio)
+          execute.test.nio2=$(on nio2)
+          execute.test.apr=$(on apr)
+          test.apr.loc=$HOME/native/tcnative/lib
+          test.openssl.path=$HOME/native/openssl/bin/openssl
+          test.threads=4
+          test.verbose=false
+          EOF
+          sed -i 's/^ *//' build.properties
+          cat build.properties
+
+      # Full suite (== `ant test` restricted to this leg's connector; the `test` target fails the
+      # build on any error/failure). Performance suites run in the next step with test.threads=1,
+      # as their timing thresholds assume an idle host.
+      - name: Test (${{ matrix.connector }})
+        run: |
+          ant -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            names=""
+            for c in ${{ inputs.test-filter }}; do names="$names **/$c.java"; done
+            ant -noinput test -Dtest.name="$names"
+          else
+            ant -noinput test -Dtest.excludePerformance=true
+          fi
+
+      - name: Test Performance suites serially (${{ matrix.connector }})
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          ant -noinput test -Dtest.threads=1 -Dtest.name="**/Test*Performance.java"
+
+      - name: Test summary (${{ matrix.connector }})
+        if: always()
+        run: |
+          python3 - output/build/logs test <<'PY'
+          import glob, os, re, sys
+          logs, srcroot = sys.argv[1], sys.argv[2]
+          files = sorted(glob.glob(os.path.join(logs, "TEST-*.txt")))
+          tot = dict(suites=0, tests=0, fail=0, err=0, skip=0)
+          skips, bad = [], []
+
+          def src_reason(cls, meth):
+              path = os.path.join(srcroot, cls.split("$")[0].replace(".", "/") + ".java")
+              if not os.path.exists(path):
+                  return "source not found"
+              lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+              meth = re.sub(r"\[.*\]$", "", meth)
+              def ann(idx):
+                  out = []
+                  j = idx - 1
+                  while j >= 0 and j >= idx - 12:
+                      s = lines[j].strip()
+                      if s.startswith("@") or s.startswith("//") or s.startswith("*") or s.startswith("/*"):
+                          out.insert(0, s)
+                          j -= 1
+                          continue
+                      break
+                  return out
+              for i, l in enumerate(lines):
+                  if re.search(r"\bvoid\s+" + re.escape(meth) + r"\s*\(", l):
+                      a = ann(i)
+                      if any(x.startswith("@Ignore") for x in a):
+                          return "@Ignore on method: " + " ".join(a)
+                      body = []
+                      for k in range(i + 1, min(len(lines), i + 80)):
+                          if re.match(r"^    (public|private|protected|@)", lines[k]):
+                              break
+                          if re.search(r"Assume\.|assume[A-Z]", lines[k]):
+                              body.append(lines[k].strip())
+                      if body:
+                          return "assumption not met: " + " | ".join(body)
+                      break
+              for i, l in enumerate(lines):
+                  if re.search(r"\bclass\s+" + re.escape(cls.split(".")[-1].split("$")[0]) + r"\b", l):
+                      a = ann(i)
+                      if any(x.startswith("@Ignore") for x in a):
+                          return "@Ignore on class: " + " ".join(a)
+                      break
+              asm = [l.strip() for l in lines if re.search(r"Assume\.|assume[A-Z]", l)]
+              if asm:
+                  return "assumption in class setup not met: " + " | ".join(asm[:3])
+              return "no reason given in source"
+
+          for f in files:
+              txt = open(f, encoding="utf-8", errors="replace").read()
+              m = re.search(r"^Testsuite: (\S+)", txt, re.M)
+              s = re.search(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)", txt)
+              if not m or not s:
+                  bad.append(os.path.basename(f))
+                  continue
+              suite = m.group(1)
+              t, fa, er, sk = map(int, s.groups())
+              tot["suites"] += 1; tot["tests"] += t; tot["fail"] += fa; tot["err"] += er; tot["skip"] += sk
+              print(f"SUITE {suite} tests={t} failures={fa} errors={er} skipped={sk}")
+              cur = None
+              tl = txt.splitlines()
+              for i, line in enumerate(tl):
+                  mc = re.match(r"^Testcase: (.+?) took ", line)
+                  if mc:
+                      cur = mc.group(1)
+                      continue
+                  ms = re.match(r"^\s+SKIPPED:?\s*(.*)$", line)
+                  if ms and cur is not None:
+                      msg = ms.group(1).strip()
+                      if not msg or re.match(r"^(got: |Expected: |AssumptionViolated|null$)", msg):
+                          extra = src_reason(suite, cur)
+                          msg = (msg + " -- " if msg else "") + extra
+                      skips.append(f"SKIPPED {suite} :: {cur} -- reason: {msg}")
+                  if re.match(r"^\s+(FAILED|Caused an ERROR)", line) and cur is not None:
+                      detail = tl[i + 1].strip() if i + 1 < len(tl) else ""
+                      print(f"FAILED {suite} :: {cur} -- {detail}")
+          print()
+          print("=== Skipped tests (with reasons) ===")
+          for s in skips:
+              print(s)
+          if bad:
+              print("Unparsed report files:", " ".join(bad))
+          passed = tot["tests"] - tot["fail"] - tot["err"] - tot["skip"]
+          print()
+          print(f"TOTALS connector=${{ matrix.connector }} suites={tot['suites']} tests={tot['tests']} passed={passed} "
+                f"failures={tot['fail']} errors={tot['err']} skipped={tot['skip']}")
+          if tot["tests"] == 0:
+              print("ERROR: no tests were executed")
+              sys.exit(1)
+          if tot["fail"] or tot["err"]:
+              sys.exit(1)
+          PY
+
+  # The jar is built on JDK 7 and the full suite runs on JDK 8 above. The CVE-2024-56337 patch adds Java 9+
+  # and Java 12+ code (Jre9Compat canonical cache handling, Jre12Compat with its Java 21 path), and a writable
+  # DirResourceSet now refuses to start when the cache cannot be disabled, so run the suites that exercise it
+  # on newer JDKs. The tree is compiled with JDK 8 (compile.release=7, like the release) and the compiled tests
+  # run on the matrix JDK through JUnit directly, because Ant 1.9.9 and 8.5.35's build.xml predate JDK 11+.
+  test-jdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["11", "17", "21"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: ''
+
+      # Installed last, so JAVA_HOME (and therefore Ant and javac) is JDK 8; the matrix JDK is JAVA_HOME_<n>_X64.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: ''
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-8.5.35-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+
+      - name: Install Ant ${{ env.ANT_VERSION }}
+        run: |
+          $CURL -o "$RUNNER_TEMP/ant.tgz" "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Prefetch build and test dependencies
+        run: |
+          L="$HOME/tomcat-build-libs"; mkdir -p "$L"
+          M=https://repo1.maven.org/maven2
+          get() { # <dest> <url>
+            if [ ! -s "$1" ]; then mkdir -p "$(dirname "$1")"; $CURL -o "$1.part" "$2"; mv "$1.part" "$1"; fi
+          }
+          if [ ! -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar" ]; then
+            $CURL -o "$RUNNER_TEMP/cd.tgz" "https://archive.apache.org/dist/commons/daemon/binaries/commons-daemon-1.1.0-bin.tar.gz"
+            tar -xzf "$RUNNER_TEMP/cd.tgz" -C "$L"
+          fi
+          get "$L/ecj-4.6.3/ecj-4.6.3.jar" "https://archive.eclipse.org/eclipse/downloads/drops4/R-4.6.3-201703010400/ecj-4.6.3.jar"
+          echo "372da97d5f37095a3616c730170dc541b93acb8f50370cd9b0d81fba4583e865f0c933dc012155f26638306b82a402eaab209123cd0a979fa7c86313c0fca477  $L/ecj-4.6.3/ecj-4.6.3.jar" | sha512sum -c -
+          get "$L/junit-4.12/junit-4.12.jar" "$M/junit/junit/4.12/junit-4.12.jar"
+          echo "2973d150c0dc1fefe998f834810d68f278ea58ec  $L/junit-4.12/junit-4.12.jar" | sha1sum -c -
+          get "$L/hamcrest-1.3/hamcrest-core-1.3.jar" "$M/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
+          get "$L/easymock-3.2/easymock-3.2.jar" "$M/org/easymock/easymock/3.2/easymock-3.2.jar"
+          get "$L/objenesis-1.2/objenesis-1.2.jar" "$M/org/objenesis/objenesis/1.2/objenesis-1.2.jar"
+          get "$L/cglib-2.2.2/cglib-nodep-2.2.2.jar" "$M/cglib/cglib-nodep/2.2.2/cglib-nodep-2.2.2.jar"
+          echo "00d456bb230c70c0b95c76fb28e429d42f275941  $L/cglib-2.2.2/cglib-nodep-2.2.2.jar" | sha1sum -c -
+          test -f "$L/commons-daemon-1.1.0/commons-daemon-1.1.0.jar"
+
+      # `deploy` builds output/build (conf and webapps), which the startup and servlets suites load.
+      - name: Compile the tree and its tests on JDK 8
+        run: |
+          printf 'base.path=%s\nexecute.validate=false\n' "$HOME/tomcat-build-libs" > build.properties
+          ant -version
+          java -version
+          ant -noinput test-compile deploy
+
+      - name: Test on JDK ${{ matrix.java }} (webresources, startup, compat, servlets and realm suites)
+        run: |
+          JAVA_BIN="$(printenv "JAVA_HOME_${{ matrix.java }}_X64")/bin/java"
+          "$JAVA_BIN" -version
+          # The module opens bin/catalina.sh adds on Java 9+ (java.lang.invoke and java.lang.reflect come from the
+          # CVE-2024-56337 patch); without java.lang/java.io a web application cannot be stopped on JDK 17+.
+          OPENS="--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED"
+          L="$HOME/tomcat-build-libs"
+          CP="output/classes:output/testclasses:webapps/examples/WEB-INF/classes:$L/junit-4.12/junit-4.12.jar:$L/hamcrest-1.3/hamcrest-core-1.3.jar:$L/easymock-3.2/easymock-3.2.jar:$L/cglib-2.2.2/cglib-nodep-2.2.2.jar:$L/objenesis-1.2/objenesis-1.2.jar:$L/ecj-4.6.3/ecj-4.6.3.jar:$L/unboundid-5.1.4/unboundid-ldapsdk-5.1.4.jar"
+          classes=$(cd output/testclasses && find org/apache/catalina/webresources org/apache/catalina/startup org/apache/tomcat/util/compat org/apache/catalina/servlets org/apache/catalina/realm -name 'Test*.class' ! -name '*$*' ! -name 'TestAbstract*' ! -name 'Tester*' ! -name '*Performance.class' | sed 's#/#.#g; s#\.class$##' | sort)
+          echo "test classes: $(echo $classes | wc -w)"
+          # One JVM per class, like `ant test` (fork="yes" forkmode="perTest"): some suites set system properties
+          # that must be in place before the class they configure is loaded (TestDefaultServletRedirectBackslash).
+          rc=0; : > jdk-test.log
+          for c in $classes; do
+            mkdir -p "output/test-tmp/$c"
+            if ! "$JAVA_BIN" $OPENS -Dfile.encoding=UTF-8 -Dtomcat.test.temp="$PWD/output/test-tmp/$c" -Dtomcat.test.basedir="$PWD" -Dtomcat.test.tomcatbuild=output/build -Dtomcat.test.protocol=org.apache.coyote.http11.Http11NioProtocol -Dtomcat.test.reports=output/build/logs -Dtomcat.test.accesslog=false -cp "$CP" org.junit.runner.JUnitCore "$c" > "jdk-$c.log" 2>&1; then
+              rc=1; cat "jdk-$c.log"
+            fi
+            echo "$c $(grep -E '^(OK \(|Tests run:)' "jdk-$c.log" | tail -1)" | tee -a jdk-test.log
+          done
+          exit $rc
+
+      - name: Test summary (JDK ${{ matrix.java }})
+        if: always()
+        run: |
+          python3 - jdk-test.log <<'PY'
+          import re, sys
+          t = f = 0
+          for line in open(sys.argv[1]):
+              m = re.search(r"OK \((\d+) tests?\)", line)
+              if m:
+                  t += int(m.group(1)); continue
+              m = re.search(r"Tests run: (\d+),\s+Failures: (\d+)", line)
+              if m:
+                  t += int(m.group(1)); f += int(m.group(2))
+          print(f"JDKTOTALS jdk=${{ matrix.java }} tests={t} failures={f}")
+          PY
