@@ -640,4 +640,167 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
             return true;
         }
     }
+
+
+    @Test
+    public void testInvalidContentLength01() {
+        doTestInvalidContentLength(false);
+    }
+
+
+    @Test
+    public void testInvalidContentLength02() {
+        doTestInvalidContentLength(true);
+    }
+
+
+    private void doTestInvalidContentLength(boolean rejectIllegalHeaderName) {
+        String[] request = new String[1];
+        request[0] =
+                "POST /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Content-Length: 12\u000734" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        doTestInvalidContentLength(rejectIllegalHeaderName, request);
+    }
+
+
+    /*
+     * A bare CR inside the content-length value must not be silently dropped
+     * (which would turn "12<CR>34" into a content length of 1234 while an
+     * upstream proxy may see 12) but must always cause the request to be
+     * rejected, even when illegal headers are otherwise ignored.
+     */
+    @Test
+    public void testInvalidContentLengthBareCr01() {
+        doTestInvalidContentLengthBareCr(false);
+    }
+
+
+    @Test
+    public void testInvalidContentLengthBareCr02() {
+        doTestInvalidContentLengthBareCr(true);
+    }
+
+
+    private void doTestInvalidContentLengthBareCr(boolean rejectIllegalHeaderName) {
+        String[] request = new String[1];
+        request[0] =
+                "POST /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Content-Length: 12\r34" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        doTestInvalidContentLength(rejectIllegalHeaderName, request);
+    }
+
+
+    /*
+     * As above but the bare CR is the last byte of the first packet and the
+     * rest of the value arrives in a second packet.
+     */
+    @Test
+    public void testInvalidContentLengthBareCrSplit01() {
+        doTestInvalidContentLengthBareCrSplit(false);
+    }
+
+
+    @Test
+    public void testInvalidContentLengthBareCrSplit02() {
+        doTestInvalidContentLengthBareCrSplit(true);
+    }
+
+
+    private void doTestInvalidContentLengthBareCrSplit(boolean rejectIllegalHeaderName) {
+        String[] request = new String[2];
+        request[0] =
+                "POST /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Content-Length: 12\r";
+        request[1] =
+                "34" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        doTestInvalidContentLength(rejectIllegalHeaderName, request);
+    }
+
+
+    private void doTestInvalidContentLength(boolean rejectIllegalHeaderName, String[] request) {
+        getTomcatInstance().getConnector().setProperty("rejectIllegalHeaderName",
+                Boolean.toString(rejectIllegalHeaderName));
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+        Assert.assertTrue(client.isResponseBodyOK());
+    }
+
+
+    /*
+     * Headers other than content-length with an invalid value are ignored
+     * (rather than causing the request to be rejected) when illegal headers
+     * are not rejected.
+     */
+    @Test
+    public void testInvalidHeaderValueIgnored() {
+
+        Bug51557Client client = new Bug51557Client("X-Bug51557Ctl", "ab\u0007cd");
+
+        client.doRequest();
+        Assert.assertTrue(client.isResponse200());
+        Assert.assertEquals("abcd", client.getResponseBody());
+        Assert.assertTrue(client.isResponseBodyOK());
+    }
+
+
+    /**
+     * Invalid request test client.
+     */
+    private class InvalidClient extends SimpleHttpClient {
+
+        private final String[] request;
+
+        public InvalidClient(String[] request) {
+            this.request = request;
+        }
+
+        private Exception doRequest() {
+
+            Tomcat tomcat = getTomcatInstance();
+
+            Context root = tomcat.addContext("", TEMP_DIR);
+            Tomcat.addServlet(root, "test", new TesterServlet());
+            root.addServletMappingDecoded("/test", "test");
+
+            try {
+                tomcat.start();
+                setPort(tomcat.getConnector().getLocalPort());
+
+                // Open connection
+                connect();
+
+                setRequest(request);
+                processRequest(); // blocks until response has been read
+
+                // Close the connection
+                disconnect();
+            } catch (Exception e) {
+                return e;
+            }
+            return null;
+        }
+
+        @Override
+        public boolean isResponseBodyOK() {
+            if (getResponseBody() == null) {
+                return false;
+            }
+            return true;
+        }
+    }
 }
