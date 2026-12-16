@@ -294,6 +294,11 @@ public class HttpParser {
     }
 
 
+    public static boolean isWhiteSpace(int c) {
+        return c == 9 || c == 32;
+    }
+
+
     public static boolean isAlpha(int c) {
         // Fast for valid alpha characters, slower for some incorrect
         // ones
