@@ -19,7 +19,6 @@ package org.apache.catalina.webresources;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.FileAttribute;
@@ -187,14 +186,13 @@ public class TestDirResourceSetLocking {
      * "/test.Jsp" (e.g. a PUT that is not mapped to the JSP servlet) is not
      * protected against a concurrent read of "/test.jsp" (e.g. JSP
      * compilation).
+     *
+     * Whether a DirResourceSet is case sensitive cannot be determined reliably
+     * (see DirResourceSet.getLockKey()), so the lock key is always case folded
+     * and paths that differ only in case share a lock on any file system.
      */
     @Test
     public void testCaseInsensitiveFileSystemUsesSameLock() throws Exception {
-        // Simulate a case insensitive file system
-        Field caseSensitive = DirResourceSet.class.getDeclaredField("caseSensitive");
-        caseSensitive.setAccessible(true);
-        caseSensitive.setBoolean(dirResourceSet, false);
-
         ResourceLock lock = dirResourceSet.lockForWrite("/test.Jsp");
         Future<Void> read;
         try {
@@ -204,6 +202,27 @@ public class TestDirResourceSetLocking {
             dirResourceSet.unlockForWrite(lock);
         }
         read.get(10, TimeUnit.SECONDS);
+    }
+
+
+    /*
+     * The case folding of the lock key is the part that matters for
+     * CVE-2024-50379 / CVE-2024-56337. Building the key is pure string
+     * manipulation and does not touch the file system, so this is
+     * deterministic on any host.
+     */
+    @Test
+    public void testLockKeyIsCaseFoldedOnAnyFileSystem() throws Exception {
+        // The key is normalized *and* lower cased.
+        ResourceLock lock1 = dirResourceSet.lockForRead("/sub/../MiXeD.JSP");
+        ResourceLock lock2 = dirResourceSet.lockForRead("/mixed.jsp");
+        try {
+            Assert.assertEquals("/mixed.jsp", lock1.key);
+            Assert.assertSame("Paths differing only in case must share a ResourceLock", lock1, lock2);
+        } finally {
+            dirResourceSet.unlockForRead(lock2);
+            dirResourceSet.unlockForRead(lock1);
+        }
     }
 
 
