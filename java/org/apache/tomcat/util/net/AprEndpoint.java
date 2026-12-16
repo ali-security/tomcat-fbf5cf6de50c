@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -80,6 +81,8 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
     // -------------------------------------------------------------- Constants
 
     private static final Log log = LogFactory.getLog(AprEndpoint.class);
+
+    private static final ThreadLocal<SocketWrapperBase<Long>> localWrapper = new ThreadLocal<>();
 
     // ----------------------------------------------------------------- Fields
 
@@ -645,6 +648,15 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
 
     @Override
     public long getSslContext(String sniHostName) {
+        // Host names are case insensitive. Use lower case consistently so the
+        // SSLHostConfig selected here is the one the strict SNI check uses.
+        if (sniHostName != null) {
+            sniHostName = sniHostName.toLowerCase(Locale.ENGLISH);
+        }
+        SocketWrapperBase<Long> socketWrapper = localWrapper.get();
+        if (socketWrapper != null) {
+            socketWrapper.setSniHostName(sniHostName);
+        }
         SSLHostConfig sslHostConfig = getSSLHostConfig(sniHostName);
         Long ctx = sslHostConfig.getOpenSslContext();
         if (ctx != null) {
@@ -850,11 +862,16 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
             step = 2;
             if (sslContext != 0) {
                 SSLSocket.attach(sslContext, socket);
-                if (SSLSocket.handshake(socket) != 0) {
-                    if (log.isDebugEnabled()) {
-                        log.debug(sm.getString("endpoint.err.handshake") + ": " + SSL.getLastError());
+                localWrapper.set(socketWrapper);
+                try {
+                    if (SSLSocket.handshake(socket) != 0) {
+                        if (log.isDebugEnabled()) {
+                            log.debug(sm.getString("endpoint.err.handshake") + ": " + SSL.getLastError());
+                        }
+                        return false;
                     }
-                    return false;
+                } finally {
+                    localWrapper.set(null);
                 }
 
                 if (negotiableProtocols.size() > 0) {

@@ -18,6 +18,7 @@ package org.apache.tomcat.util.net;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -70,6 +71,74 @@ public class TestTLSClientHelloExtractor {
         testInput.put((byte) 0);
 
         doTestInputNeedRead(testInput);
+    }
+
+
+    @Test
+    public void testSniHostNameLowerCase() throws IOException {
+        TLSClientHelloExtractor extractor =
+                new TLSClientHelloExtractor(createClientHello("LocalHost"));
+        Assert.assertEquals(ExtractorResult.COMPLETE, extractor.getResult());
+        // Host names are case insensitive and SSLHostConfig lookups are made
+        // in lower case so the SNI host name must be lower case too
+        Assert.assertEquals("localhost", extractor.getSNIValue());
+    }
+
+
+    @Test(expected=IOException.class)
+    public void testSniHostNameTrailingPeriod() throws IOException {
+        // RFC 6066 does not permit a trailing period in the SNI host name
+        new TLSClientHelloExtractor(createClientHello("localhost."));
+    }
+
+
+    private static ByteBuffer createClientHello(String sniHostName) {
+        byte[] hostName = sniHostName.getBytes(StandardCharsets.US_ASCII);
+        // Server name list length, name type, name length, name
+        int sniDataLength = 2 + 1 + 2 + hostName.length;
+        // Extension type, extension data length, extension data
+        int extensionsLength = 2 + 2 + sniDataLength;
+        // Version, random, session ID, cipher suites, compression methods,
+        // extensions
+        int clientHelloLength = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extensionsLength;
+
+        ByteBuffer testInput = ByteBuffer.allocate(1024);
+        // TLS handshake
+        testInput.put((byte) 22);
+        // TLS 1.0
+        testInput.put((byte) 3);
+        testInput.put((byte) 1);
+        // Record length
+        testInput.putShort((short) (4 + clientHelloLength));
+        // Type 1 (client hello) and the three byte client hello size
+        testInput.put((byte) 1);
+        testInput.put((byte) 0);
+        testInput.putShort((short) clientHelloLength);
+        // TLS 1.2
+        testInput.put((byte) 3);
+        testInput.put((byte) 3);
+        // Random
+        testInput.put(new byte[32]);
+        // No session ID
+        testInput.put((byte) 0);
+        // One cipher suite - TLS_RSA_WITH_AES_128_CBC_SHA
+        testInput.putShort((short) 2);
+        testInput.putShort((short) 0x002f);
+        // One compression method - null
+        testInput.put((byte) 1);
+        testInput.put((byte) 0);
+        // Extensions
+        testInput.putShort((short) extensionsLength);
+        // Server name extension
+        testInput.putShort((short) 0);
+        testInput.putShort((short) sniDataLength);
+        testInput.putShort((short) (1 + 2 + hostName.length));
+        // Host name type
+        testInput.put((byte) 0);
+        testInput.putShort((short) hostName.length);
+        testInput.put(hostName);
+
+        return testInput;
     }
 
 
