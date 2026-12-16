@@ -258,6 +258,56 @@ public class TestFormAuthenticator extends TomcatBaseTest {
     }
 
 
+    /*
+     * Session fixation (CVE-2019-17563): the session ID must be changed by the
+     * response to the successful j_security_check request so that a session ID
+     * known to an attacker before the login can not be used to access the
+     * protected resource once the user has authenticated.
+     */
+    @Test
+    public void testSessionIdChangedOnLoginRequest() throws Exception {
+        client = new FormAuthClient(CLIENT_USE_COOKIES, CLIENT_USE_HTTP_11,
+                SERVER_USE_COOKIES, SERVER_CHANGE_SESSID);
+
+        // First request for protected resource gets the login page
+        client.doResourceRequest("GET", false, null, null);
+        Assert.assertTrue(client.isResponse200());
+        Assert.assertTrue(client.isResponseBodyOK());
+        String loginUri = client.extractBodyUri(
+                FormAuthClient.LOGIN_PARAM_TAG,
+                FormAuthClient.LOGIN_RESOURCE);
+        String fixedSessionId = client.getSessionId();
+        Assert.assertNotNull(fixedSessionId);
+        client.reset();
+
+        // Second request replies to the login challenge
+        client.doLoginRequest(loginUri);
+        Assert.assertTrue("login failed " + client.getResponseLine(),
+                client.isResponse303());
+        String redirectUri = client.getRedirectUri();
+        String authenticatedSessionId = client.getSessionId();
+        Assert.assertNotNull(authenticatedSessionId);
+        Assert.assertFalse("Session ID not changed by the login request",
+                fixedSessionId.equals(authenticatedSessionId));
+        client.reset();
+
+        // An attacker using the pre-login session ID must not be able to
+        // access the protected resource
+        client.setSessionId(fixedSessionId);
+        client.doResourceRequest("GET", true, redirectUri, null);
+        Assert.assertTrue(client.isResponse200());
+        Assert.assertTrue(client.isResponseBodyOK(FormAuthClient.LOGIN_REQUIRED));
+        client.reset();
+
+        // The authenticated user can access the protected resource
+        client.setSessionId(authenticatedSessionId);
+        client.doResourceRequest("GET", true, redirectUri, null);
+        Assert.assertTrue(client.isResponse200());
+        Assert.assertTrue(client.isResponseBodyOK(FormAuthClient.LOGIN_SUCCESSFUL));
+        client.reset();
+    }
+
+
     @Test
     public void doTestSelectedMethods() throws Exception {
 
