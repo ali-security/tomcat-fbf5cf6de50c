@@ -125,6 +125,13 @@ import org.ietf.jgss.GSSException;
  */
 public class Request implements org.apache.catalina.servlet4preview.http.HttpServletRequest {
 
+    /**
+     * The default value of the maximum number of locales to parse from the
+     * Accept-Language header(s). Must match the default of the maxLocaleCount
+     * attribute of the Connector with which a Request is associated.
+     */
+    private static final int DEFAULT_MAX_LOCALE_COUNT = 10;
+
     private static final Log log = LogFactory.getLog(Request.class);
 
     // ----------------------------------------------------------- Constructors
@@ -564,6 +571,26 @@ public class Request implements org.apache.catalina.servlet4preview.http.HttpSer
      */
     public void setConnector(Connector connector) {
         this.connector = connector;
+    }
+
+
+    /**
+     * The maximum number of locales permitted for a request. The
+     * Accept-Language header value is untrusted input bounded only by the
+     * maximum header size so the number of locales is bounded by default to
+     * limit the per-request processing and the number of distinct locales
+     * exposed to web applications and internal components. Locales beyond
+     * this limit are ignored when the locales are parsed. A value of less than
+     * zero means no limit.
+     *
+     * @return the maximum number of locales permitted for this request
+     */
+    private int getMaxLocaleCount() {
+        Connector connector = getConnector();
+        if (connector == null) {
+            return DEFAULT_MAX_LOCALE_COUNT;
+        }
+        return connector.getMaxLocaleCount();
     }
 
 
@@ -3476,8 +3503,15 @@ public class Request implements org.apache.catalina.servlet4preview.http.HttpSer
 
         // Process the quality values in highest->lowest order (due to
         // negating the Double value when creating the key)
+        int maxLocaleCount = getMaxLocaleCount();
         for (ArrayList<Locale> list : locales.values()) {
             for (Locale locale : list) {
+                if (maxLocaleCount > -1 && this.locales.size() >= maxLocaleCount) {
+                    // Ignore any locales beyond the limit
+                    log.info(sm.getString("coyoteRequest.tooManyLocales",
+                            Integer.valueOf(maxLocaleCount)));
+                    return;
+                }
                 addLocale(locale);
             }
         }
@@ -3492,9 +3526,27 @@ public class Request implements org.apache.catalina.servlet4preview.http.HttpSer
      */
     protected void parseLocalesHeader(String value, TreeMap<Double, ArrayList<Locale>> locales) {
 
+        // Determine how many more entries are of interest. One more than the
+        // maximum is parsed so that a header that exceeds the limit can be
+        // detected and logged. Parsing no further entries once the limit is
+        // reached avoids creating Locale objects for entries that can never
+        // be used.
+        int maxLocaleCount = getMaxLocaleCount();
+        int maxElements = -1;
+        if (maxLocaleCount > -1) {
+            int current = 0;
+            for (ArrayList<Locale> list : locales.values()) {
+                current += list.size();
+            }
+            maxElements = maxLocaleCount + 1 - current;
+            if (maxElements < 1) {
+                return;
+            }
+        }
+
         List<AcceptLanguage> acceptLanguages;
         try {
-            acceptLanguages = AcceptLanguage.parse(new StringReader(value));
+            acceptLanguages = AcceptLanguage.parse(new StringReader(value), maxElements);
         } catch (IOException e) {
             // Mal-formed headers are ignore. Do the same in the unlikely event
             // of an IOException.
