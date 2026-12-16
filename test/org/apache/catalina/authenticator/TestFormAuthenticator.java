@@ -30,7 +30,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Session;
 import org.apache.catalina.Valve;
+import org.apache.catalina.session.StandardSession;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.TesterServlet;
@@ -305,6 +307,46 @@ public class TestFormAuthenticator extends TomcatBaseTest {
         Assert.assertTrue(client.isResponse200());
         Assert.assertTrue(client.isResponseBodyOK(FormAuthClient.LOGIN_SUCCESSFUL));
         client.reset();
+    }
+
+
+    /*
+     * Open redirect (CVE-2023-41080): a saved request URI that starts with
+     * multiple '/' characters must not be turned into a protocol relative
+     * redirect to a host of the attacker's choice.
+     */
+    @Test
+    public void testSavedRequestUrlProtocolRelative() {
+        doTestSavedRequestUrl("//evil.example.com/protected", null,
+                "/evil.example.com/protected");
+    }
+
+    @Test
+    public void testSavedRequestUrlProtocolRelativeManySlashes() {
+        doTestSavedRequestUrl("////evil.example.com", "a=b",
+                "/evil.example.com?a=b");
+    }
+
+    @Test
+    public void testSavedRequestUrlNormal() {
+        doTestSavedRequestUrl("/examples/protected", "a=b",
+                "/examples/protected?a=b");
+    }
+
+    private void doTestSavedRequestUrl(String requestURI, String queryString,
+            String expected) {
+        SavedRequest saved = new SavedRequest();
+        saved.setRequestURI(requestURI);
+        saved.setQueryString(queryString);
+
+        Session session = new StandardSession(null);
+        session.setNote(Constants.FORM_REQUEST_NOTE, saved);
+
+        FormAuthenticator authenticator = new FormAuthenticator();
+        String redirect = authenticator.savedRequestURL(session);
+
+        Assert.assertEquals(expected, redirect);
+        Assert.assertFalse(redirect.startsWith("//"));
     }
 
 
