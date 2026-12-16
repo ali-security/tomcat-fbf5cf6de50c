@@ -921,4 +921,50 @@ public class TestRewriteValve extends TomcatBaseTest {
                 URLDecoder.decode(expectedSegment, "UTF-8")));
         Assert.assertTrue(body, body.contains("REQUEST-QUERY-STRING: " + expectedQueryString));
     }
+
+
+    @Test
+    public void testOrCondDoesNotSkipNonOrCond() throws Exception {
+        doTestOrCond("/other", HttpServletResponse.SC_OK);
+    }
+
+
+    @Test
+    public void testOrCondAppliesNonOrCond() throws Exception {
+        doTestOrCond("/admin", HttpServletResponse.SC_FOUND);
+    }
+
+
+    private void doTestOrCond(String request, int expectedStatus) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration(
+                "RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                        "RewriteCond %{HTTP_HOST} 127.0.0.1\n" +
+                        "RewriteCond %{REQUEST_URI} ^/admin\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]");
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/other", "snoop");
+        ctx.addServletMappingDecoded("/admin", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + request, res, false);
+
+        Assert.assertEquals(expectedStatus, rc);
+
+        if (expectedStatus == HttpServletResponse.SC_OK) {
+            res.setCharset(StandardCharsets.UTF_8);
+            String body = res.toString();
+            Assert.assertTrue(body, body.contains("REQUEST-URI: " + request));
+        }
+    }
 }
