@@ -53,6 +53,7 @@ import org.apache.catalina.core.AprLifecycleListener;
 import org.apache.catalina.core.StandardServer;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.jni.Library;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.codec.binary.Base64;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate.Type;
@@ -214,6 +215,7 @@ public class TestCrlSupport extends TomcatBaseTest {
             // the OpenSSL trust configuration
             Assume.assumeTrue("The APR/native connector only supports OpenSSL with PEM files",
                     useOpenSSL && useOpenSSLTrust && PEM.equals(serverCertificateSource));
+            assumeTomcatNativeSupportsCrl();
             return;
         }
 
@@ -223,8 +225,25 @@ public class TestCrlSupport extends TomcatBaseTest {
             AprLifecycleListener listener = new AprLifecycleListener();
             listener.setSSLRandomSeed("/dev/urandom");
             server.addLifecycleListener(listener);
+            assumeTomcatNativeSupportsCrl();
         }
         tomcat.getConnector().setAttribute("sslImplementationName", sslImplementationName);
+    }
+
+
+    /*
+     * Tomcat Native versions before 1.2.22 crash the JVM on Connector start
+     * when a certificate revocation file or path is configured for OpenSSL
+     * (https://bz.apache.org/bugzilla/show_bug.cgi?id=63500) so CRL support
+     * can only be tested with OpenSSL when a fixed version is available.
+     */
+    private static void assumeTomcatNativeSupportsCrl() {
+        Assume.assumeTrue("Tomcat Native is not available", AprLifecycleListener.isAprAvailable());
+        int version = Library.TCN_MAJOR_VERSION * 10000 + Library.TCN_MINOR_VERSION * 100 +
+                Library.TCN_PATCH_VERSION;
+        Assume.assumeTrue("Tomcat Native " + Library.TCN_MAJOR_VERSION + "." + Library.TCN_MINOR_VERSION +
+                "." + Library.TCN_PATCH_VERSION + " crashes when a CRL is configured (BZ 63500)",
+                version >= 10222);
     }
 
 
