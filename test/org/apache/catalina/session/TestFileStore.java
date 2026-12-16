@@ -100,6 +100,17 @@ public class TestFileStore extends LoggingBaseTest {
 
 
     @Test
+    public void testLoadOutsideStorageDirectorySamePrefix() throws Exception {
+        File outside = createSessionFile(siblingDir, "outside");
+        Assert.assertTrue(outside.isFile());
+
+        // The canonical path of the sibling directory starts with the
+        // characters of the storage directory but is not inside it
+        Assert.assertNull(store.load("../store-other/outside"));
+    }
+
+
+    @Test
     public void testRemoveOutsideStorageDirectory() throws Exception {
         File outside = createSessionFile(baseDir, "victim");
         Assert.assertTrue(outside.isFile());

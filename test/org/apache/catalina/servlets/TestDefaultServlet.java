@@ -587,6 +587,74 @@ public class TestDefaultServlet extends TomcatBaseTest {
         tomcat.stop();
     }
 
+    /*
+     * A global XSLT file located in the conf directory is used for directory
+     * listings.
+     */
+    @Test
+    public void testGlobalXsltFileInConf() throws Exception {
+        File conf = new File(getTemporaryDirectory(), "conf");
+        String body = doTestGlobalXsltFile(conf, "listing.xsl");
+        Assert.assertTrue(body, body.contains(XSLT_MARKER));
+    }
+
+
+    /*
+     * A global XSLT file located in a directory that is not the conf
+     * directory, but whose name starts with "conf", must not be used.
+     */
+    @Test
+    public void testGlobalXsltFileOutsideConf() throws Exception {
+        File confOther = new File(getTemporaryDirectory(), "conf-other");
+        String body = doTestGlobalXsltFile(confOther, "../conf-other/listing.xsl");
+        Assert.assertFalse(body, body.contains(XSLT_MARKER));
+    }
+
+
+    private static final String XSLT_MARKER = "GLOBAL-XSLT-APPLIED";
+
+    private String doTestGlobalXsltFile(File xsltDir, String globalXsltFile)
+            throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        if (!xsltDir.mkdirs() && !xsltDir.isDirectory()) {
+            Assert.fail("Unable to create directory [" + xsltDir + "]");
+        }
+        File xslt = new File(xsltDir, "listing.xsl");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(xslt), "UTF-8")) {
+            w.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                    "<xsl:stylesheet version=\"1.0\"" +
+                    " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n" +
+                    "<xsl:output method=\"text\"/>\n" +
+                    "<xsl:template match=\"/\">" + XSLT_MARKER + "</xsl:template>\n" +
+                    "</xsl:stylesheet>\n");
+        }
+
+        File appDir = new File(getTemporaryDirectory(), "listing");
+        if (!appDir.mkdirs() && !appDir.isDirectory()) {
+            Assert.fail("Unable to create directory [" + appDir + "]");
+        }
+        File content = new File(appDir, "content.txt");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(content), "UTF-8")) {
+            w.write("content");
+        }
+
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+        Wrapper defaultServlet = Tomcat.addServlet(ctx, "default",
+                DefaultServlet.class.getName());
+        defaultServlet.addInitParameter("listings", "true");
+        defaultServlet.addInitParameter("globalXsltFile", globalXsltFile);
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        return res.toString();
+    }
+
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
