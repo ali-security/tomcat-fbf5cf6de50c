@@ -86,9 +86,23 @@ public abstract class Http2TestBase extends TomcatBaseTest {
 
     private long pingAckDelayMillis = 0;
 
+    private boolean ackSettings = true;
+
 
     protected void setPingAckDelayMillis(long delay) {
         pingAckDelayMillis = delay;
+    }
+
+
+    /**
+     * Controls whether the test client acknowledges SETTINGS frames received
+     * from the server.
+     *
+     * @param ackSettings {@code true} to acknowledge SETTINGS frames (the
+     *                    default), {@code false} to never acknowledge them
+     */
+    protected void setAckSettings(boolean ackSettings) {
+        this.ackSettings = ackSettings;
     }
 
     /**
@@ -1017,7 +1031,9 @@ public abstract class Http2TestBase extends TomcatBaseTest {
                 trace.append("0-Settings-Ack\n");
             } else {
                 trace.append("0-Settings-End\n");
-                sendSettings(0,  true);
+                if (ackSettings) {
+                    sendSettings(0,  true);
+                }
             }
         }
 
