@@ -176,11 +176,66 @@ public class TestLoadBalancerDrainingValve {
         runValve("DIS", false, true, true, "foo=bar");
     }
 
+    @Test
+    public void testDisabledInvalidSessionProtocolRelativeUri() throws Exception {
+        // A protocol relative redirect would send the client to another host
+        runValve("DIS", false, false, false, null, "//evil.com/path", "/evil.com/path");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionManyLeadingSlashes() throws Exception {
+        runValve("DIS", false, false, false, "foo=bar", "////evil.com", "/evil.com");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionLeadingSlashBackslash() throws Exception {
+        // Browsers treat \ as / so /\host is also a protocol relative redirect
+        runValve("DIS", false, false, false, null, "/\\evil.com/path", "/evil.com/path");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionLeadingBackslashSlash() throws Exception {
+        runValve("DIS", false, false, false, "foo=bar", "\\/evil.com", "/evil.com");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionLeadingBackslashes() throws Exception {
+        runValve("DIS", false, false, false, null, "//\\\\evil.com", "/evil.com");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionUriParamProtocolRelative() throws Exception {
+        // Removing the session ID path parameter must not create a protocol
+        // relative redirect
+        runValve("DIS", false, false, false, null, "/;JSESSIONID=cafebabe/evil.com", "/evil.com");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionUriParam() throws Exception {
+        runValve("DIS", false, false, false, null, "/test/path;JSESSIONID=cafebabe", "/test/path");
+    }
+
+    @Test
+    public void testDisabledInvalidSessionUriParamKeepsPath() throws Exception {
+        runValve("DIS", false, false, false, null, "/test;JSESSIONID=cafebabe/path", "/test/path");
+    }
+
     private void runValve(String jkActivation,
                           boolean validSessionId,
                           boolean expectInvokeNext,
                           boolean enableIgnore,
                           String queryString) throws Exception {
+        runValve(jkActivation, validSessionId, expectInvokeNext, enableIgnore, queryString,
+                "/test/path", "/test/path");
+    }
+
+    private void runValve(String jkActivation,
+                          boolean validSessionId,
+                          boolean expectInvokeNext,
+                          boolean enableIgnore,
+                          String queryString,
+                          String requestURI,
+                          String expectedLocationPath) throws Exception {
         IMocksControl control = EasyMock.createControl();
         ServletContext servletContext = control.createMock(ServletContext.class);
         Context ctx = control.createMock(Context.class);
@@ -189,7 +244,6 @@ public class TestLoadBalancerDrainingValve {
 
         String sessionCookieName = "JSESSIONID";
         String sessionId = "cafebabe";
-        String requestURI = "/test/path";
         SessionCookieConfig cookieConfig = new CookieConfig();
         cookieConfig.setDomain("example.com");
         cookieConfig.setName(sessionCookieName);
@@ -238,7 +292,7 @@ public class TestLoadBalancerDrainingValve {
                 // These two lines just mean EasyMock.expect(response.addCookie) but for a void method
                 response.addCookie(expectedCookie);
                 EasyMock.expect(ctx.getSessionCookieName()).andReturn(sessionCookieName); // Indirect call
-                String expectedRequestURI = requestURI;
+                String expectedRequestURI = expectedLocationPath;
                 if(null != queryString)
                     expectedRequestURI = expectedRequestURI + '?' + queryString;
                 response.setHeader("Location", expectedRequestURI);
